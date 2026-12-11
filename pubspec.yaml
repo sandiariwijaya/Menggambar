@@ -1,0 +1,17 @@
+name: cece_drawing
+description: Cece Drawing - aplikasi menggambar untuk anak 10 tahun ke atas.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.5.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/
+    - assets/stickers/
