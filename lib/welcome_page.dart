@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'credit.dart';
 import 'drawing_page.dart';
 import 'main.dart';
 import 'native.dart';
@@ -159,7 +160,9 @@ class _WelcomePageState extends State<WelcomePage> with SingleTickerProviderStat
           children: [
             ..._floaters(size),
             SafeArea(
-              child: Center(
+              child: Column(children: [
+                Expanded(
+                  child: Center(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(24),
                   child: landscape
@@ -169,7 +172,10 @@ class _WelcomePageState extends State<WelcomePage> with SingleTickerProviderStat
                         )
                       : Column(children: [icon, const SizedBox(height: 26), form]),
                 ),
-              ),
+                  ),
+                ),
+                const CreditRibbon(),
+              ]),
             ),
           ],
         ),

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'color_picker.dart';
+import 'credit.dart';
 import 'main.dart';
 import 'models.dart';
 import 'native.dart';
@@ -102,6 +103,7 @@ class _DrawingPageState extends State<DrawingPage> {
   Size _area = Size.zero;
   double _zoom = 1;
   Offset _pan = Offset.zero;
+  double _viewRot = 0; // putaran kertas (radian)
   final _repaint = ValueNotifier<int>(0);
 
   // ----- cache gambar -----
@@ -119,8 +121,10 @@ class _DrawingPageState extends State<DrawingPage> {
   bool _gesture = false;
   bool _gestureObj = false;
   Offset _g0Focal = Offset.zero;
-  double _g0Dist = 1, _g0Angle = 0, _g0Zoom = 1, _g0Size = 1, _g0Rot = 0;
-  Offset _g0Pan = Offset.zero;
+  double _g0Dist = 1, _g0Angle = 0, _g0Size = 1, _g0Rot = 0;
+  double _g0ViewRot = 0, _g0Scale = 1, _rotOffset = 0;
+  bool _rotEngaged = false;
+  Offset _g0CanvasPt = Offset.zero;
   Offset? _tapStart;
   bool _tapCandidate = false;
   bool _busy = false;
@@ -152,21 +156,57 @@ class _DrawingPageState extends State<DrawingPage> {
   }
 
   // ================= view transform =================
-  double get _baseScale {
+  /// Skala agar kertas (yang sedang diputar) pas di layar.
+  double _baseScaleFor(double rot) {
     final cs = _cs!;
-    return math.min(_area.width / cs.width, _area.height / cs.height);
+    final c = math.cos(rot).abs(), sn = math.sin(rot).abs();
+    final bw = cs.width * c + cs.height * sn;
+    final bh = cs.width * sn + cs.height * c;
+    return math.min(_area.width / bw, _area.height / bh);
   }
+
+  double get _baseScale => _baseScaleFor(_viewRot);
 
   double get _scale => _baseScale * _zoom;
 
-  Offset _centeredTL(double scale) {
-    final cs = _cs!;
-    return Offset((_area.width - cs.width * scale) / 2, (_area.height - cs.height * scale) / 2);
+  Offset get _areaCenter => _area.center(Offset.zero);
+
+  Offset _rotateVec(Offset v, double a) {
+    final c = math.cos(a), sn = math.sin(a);
+    return Offset(v.dx * c - v.dy * sn, v.dx * sn + v.dy * c);
   }
 
-  Offset get _topLeft => _centeredTL(_scale) + _pan;
+  Offset _toCanvas(Offset p) => _center + _rotateVec((p - _areaCenter - _pan) / _scale, -_viewRot);
 
-  Offset _toCanvas(Offset p) => (p - _topLeft) / _scale;
+  double _normRot(double a) {
+    var x = a % (2 * math.pi);
+    if (x > math.pi) x -= 2 * math.pi;
+    return x;
+  }
+
+  /// Ubah putaran/zoom dengan titik di tengah layar tetap di tempat.
+  void _setViewAroundCenter(double rot, double zoom) {
+    if (_cs == null) return;
+    final cp = _toCanvas(_areaCenter);
+    _viewRot = _normRot(rot);
+    _zoom = zoom.clamp(0.4, 8.0);
+    _pan = -_rotateVec((cp - _center) * _scale, _viewRot);
+    _viewTouched();
+  }
+
+  void _viewTouched() {
+    _repaint.value++;
+    final changed = (_zoom - 1).abs() > 0.01 || _viewRot.abs() > 0.001 || _pan.distance > 1;
+    if (changed != _zoomShown) setState(() => _zoomShown = changed);
+  }
+
+  void _snapRotation() {
+    const step = math.pi / 2;
+    final snapped = (_viewRot / step).round() * step;
+    if ((snapped - _viewRot).abs() < 0.12 && snapped != _viewRot) {
+      _setViewAroundCenter(snapped, _zoom);
+    }
+  }
 
   Offset get _center => _cs!.center(Offset.zero);
 
@@ -256,7 +296,11 @@ class _DrawingPageState extends State<DrawingPage> {
     if (_gesture) {
       if (_pointers.isEmpty) {
         _gesture = false;
-        if (_gestureObj) setState(() {});
+        if (_gestureObj) {
+          setState(() {});
+        } else {
+          _snapRotation();
+        }
       } else if (_pointers.length == 1) {
         // sisa satu jari: jangan mulai menggambar baru
       }
@@ -381,8 +425,11 @@ class _DrawingPageState extends State<DrawingPage> {
     _g0Focal = (pts[0] + pts[1]) / 2;
     _g0Dist = math.max(1.0, (pts[0] - pts[1]).distance);
     _g0Angle = math.atan2(pts[1].dy - pts[0].dy, pts[1].dx - pts[0].dx);
-    _g0Zoom = _zoom;
-    _g0Pan = _pan;
+    _g0ViewRot = _viewRot;
+    _g0Scale = _scale;
+    _g0CanvasPt = _toCanvas(_g0Focal);
+    _rotEngaged = false;
+    _rotOffset = 0;
     final sel = _selected;
     _gestureObj = sel != null && (_tool == Tool.move || _tool == Tool.sticker || _tool == Tool.text);
     if (_gestureObj && sel != null) {
@@ -406,16 +453,18 @@ class _DrawingPageState extends State<DrawingPage> {
       _elChanged();
       return;
     }
-    // zoom & geser kanvas, titik di bawah jari tetap di tempat
-    final s0 = _baseScale * _g0Zoom;
-    final tl0 = _centeredTL(s0) + _g0Pan;
-    final cp = (_g0Focal - tl0) / s0;
-    _zoom = (_g0Zoom * dist / _g0Dist).clamp(0.5, 8.0);
-    final s = _baseScale * _zoom;
-    final tl = focal - cp * s;
-    _pan = tl - _centeredTL(s);
-    _repaint.value++;
-    if ((_zoom - 1).abs() > 0.01 && !_zoomShown) setState(() => _zoomShown = true);
+    // zoom, putar & geser kertas; titik di bawah jari tetap di tempat
+    final dAngle = _normRot(angle - _g0Angle);
+    if (!_rotEngaged && dAngle.abs() > 0.17) {
+      _rotEngaged = true;
+      _rotOffset = dAngle;
+    }
+    final newRot = _rotEngaged ? _normRot(_g0ViewRot + dAngle - _rotOffset) : _g0ViewRot;
+    final sNew = _g0Scale * dist / _g0Dist;
+    _viewRot = newRot;
+    _zoom = (sNew / _baseScaleFor(newRot)).clamp(0.4, 8.0);
+    _pan = focal - _areaCenter - _rotateVec((_g0CanvasPt - _center) * _scale, _viewRot);
+    _viewTouched();
   }
 
   bool _zoomShown = false;
@@ -424,6 +473,7 @@ class _DrawingPageState extends State<DrawingPage> {
     setState(() {
       _zoom = 1;
       _pan = Offset.zero;
+      _viewRot = 0;
       _zoomShown = false;
     });
     _repaint.value++;
@@ -989,6 +1039,7 @@ class _DrawingPageState extends State<DrawingPage> {
                         : _canvasArea(),
                   ),
                   if (!wide) _bottomPanel(),
+                  const CreditRibbon(),
                 ],
               ),
               if (_busy)
@@ -1054,7 +1105,6 @@ class _DrawingPageState extends State<DrawingPage> {
           _barBtn(Icons.undo_rounded, 'Undo', _undo.isEmpty ? null : _doUndo),
           _barBtn(Icons.redo_rounded, 'Redo', _redo.isEmpty ? null : _doRedo),
           _barBtn(Icons.auto_awesome, 'Simetri: ${_symNames[_sym]}', _chooseSym, active: _sym != Sym.none),
-          if (_zoomShown) _barBtn(Icons.zoom_out_map, 'Ukuran normal', _resetZoom),
           if (wide) ...[
             _barBtn(Icons.wallpaper, 'Kertas & latar', _openBackground),
             _barBtn(Icons.delete_sweep_outlined, 'Hapus semua', _clearAll),
@@ -1097,19 +1147,71 @@ class _DrawingPageState extends State<DrawingPage> {
       _area = Size(bc.maxWidth, bc.maxHeight);
       _cs ??= Size(math.max(200.0, bc.maxWidth - 24).floorToDouble(), math.max(200.0, bc.maxHeight - 24).floorToDouble());
       return ClipRect(
-        child: Listener(
-          behavior: HitTestBehavior.opaque,
-          onPointerDown: _onDown,
-          onPointerMove: _onMove,
-          onPointerUp: (e) => _onUp(e),
-          onPointerCancel: (e) => _onUp(e, cancel: true),
-          child: CustomPaint(
-            size: _area,
-            painter: _BoardPainter(this),
-          ),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: _onDown,
+                onPointerMove: _onMove,
+                onPointerUp: (e) => _onUp(e),
+                onPointerCancel: (e) => _onUp(e, cancel: true),
+                child: CustomPaint(
+                  size: _area,
+                  painter: _BoardPainter(this),
+                ),
+              ),
+            ),
+            Positioned(right: 8, bottom: 8, child: _viewControls()),
+          ],
         ),
       );
     });
+  }
+
+  /// Tombol putar & perbesar kertas gambar.
+  Widget _viewControls() {
+    Widget btn(IconData icon, String tip, VoidCallback onTap) => Padding(
+          padding: const EdgeInsets.all(2),
+          child: Material(
+            color: Colors.white,
+            shape: const CircleBorder(),
+            elevation: 2,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onTap,
+              child: Tooltip(
+                message: tip,
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(icon, size: 22, color: kPurple),
+                ),
+              ),
+            ),
+          ),
+        );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        if (_zoomShown)
+          ValueListenableBuilder<int>(
+            valueListenable: _repaint,
+            builder: (ctx, _, __) => Container(
+              margin: const EdgeInsets.only(bottom: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(10)),
+              child: Text('${(_zoom * 100).round()}%  ·  ${(_viewRot * 180 / math.pi).round()}°',
+                  style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700)),
+            ),
+          ),
+        btn(Icons.zoom_in, 'Perbesar', () => _setViewAroundCenter(_viewRot, _zoom * 1.25)),
+        btn(Icons.zoom_out, 'Perkecil', () => _setViewAroundCenter(_viewRot, _zoom / 1.25)),
+        btn(Icons.rotate_left, 'Putar ke kiri', () => _setViewAroundCenter(_viewRot - math.pi / 2, _zoom)),
+        btn(Icons.rotate_right, 'Putar ke kanan', () => _setViewAroundCenter(_viewRot + math.pi / 2, _zoom)),
+        if (_zoomShown) btn(Icons.fit_screen, 'Kembali normal', _resetZoom),
+      ],
+    );
   }
 
   // ---------- panel alat ----------
@@ -1475,10 +1577,12 @@ class _BoardPainter extends CustomPainter {
     final cs = s._cs;
     if (cs == null || s._area.isEmpty) return;
     final scale = s._scale;
-    final tl = s._topLeft;
+    final ac = s._areaCenter + s._pan;
     canvas.save();
-    canvas.translate(tl.dx, tl.dy);
+    canvas.translate(ac.dx, ac.dy);
+    canvas.rotate(s._viewRot);
     canvas.scale(scale);
+    canvas.translate(-cs.width / 2, -cs.height / 2);
     final r = Offset.zero & cs;
     canvas.drawRRect(
         RRect.fromRectAndRadius(r.shift(Offset(0, 4 / scale)), Radius.circular(6 / scale)),
